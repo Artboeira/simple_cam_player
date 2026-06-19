@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.estudioab.camcam</string>
+
+    <!-- __CAMCAM_PATH__ é substituído pelo install.sh pelo caminho real. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>__CAMCAM_PATH__</string>
+    </array>
+
+    <!-- Sobe no login (sessão Aqua exige usuário logado → habilite auto-login). -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- Relança apenas em saída anormal (crash). Saída limpa via ESC/Cmd+Q
+         (exit 0) NÃO relança — permite parar para manutenção. -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>StandardErrorPath</key>
+    <string>/tmp/camcam.log</string>
+    <key>StandardOutPath</key>
+    <string>/tmp/camcam.log</string>
+</dict>
+</plist>
