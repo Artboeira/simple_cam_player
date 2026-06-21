@@ -1,11 +1,19 @@
-// camcam — câmera fullscreen para kiosk
+// camcam — câmeras fullscreen para kiosk (2 telas / 2 câmeras)
 // Estúdio AB · instalação OCI BH · Mac mini Late 2014 / High Sierra 10.13.6
 //
-// Pega a câmera padrão (única conectada) e mostra o vídeo em fullscreen, sem
-// controles, cursor oculto. ESC ou Cmd+Q encerra (saída limpa, para manutenção).
+// Abre uma janela fullscreen por tela conectada e mostra uma câmera em cada,
+// sem controles, cursor oculto. O mapeamento câmera↔tela é escolhido AO VIVO:
+//
+//   ESPAÇO  troca as câmeras entre as duas telas
+//   S       salva o mapeamento atual (sobrevive ao reboot)
+//   ESC     encerra de forma limpa (para manutenção)  · Cmd+Q idem
+//
+// Com apenas 1 câmera presente, ela é espelhada nas duas telas; quando a 2ª
+// câmera aparece (hotplug USB) ela assume sozinha a tela que estava espelhando.
 //
 // Preview via AVCaptureVideoPreviewLayer = composição na GPU, sem transcode:
-// o caminho mais leve possível para o hardware antigo.
+// o caminho mais leve possível para o hardware antigo. Uma AVCaptureSession por
+// câmera (o macc não tem multi-cam numa só sessão como o iOS).
 
 #import <Cocoa/Cocoa.h>
 #import <AVFoundation/AVFoundation.h>
@@ -16,12 +24,27 @@
 // (Macro porque a constante da AVFoundation é extern, não compile-time.)
 #define kVideoGravity AVLayerVideoGravityResizeAspectFill
 
-// Espera pela câmera no boot: o USB/UVC pode demorar a enumerar após ligar.
+// Espera por (pelo menos uma) câmera no boot: o USB/UVC pode demorar a enumerar.
 static const int    kDeviceRetries   = 20;    // tentativas
 static const double kDeviceRetrySec  = 0.5;   // intervalo entre tentativas
 
+// ── Controle exposto para a view de captura de teclado ─────────────────────
+@protocol CamControl <NSObject>
+- (void)swapCameras;   // ESPAÇO: troca as câmeras entre as telas
+- (void)saveConfig;    // S: persiste o mapeamento atual
+@end
+
+// ── Janela kiosk: borderless PRECISA poder virar key p/ receber keyDown ────
+@interface KioskWindow : NSWindow
+@end
+@implementation KioskWindow
+- (BOOL)canBecomeKeyWindow  { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
+
 // ── View que hospeda o preview e captura o teclado ─────────────────────────
 @interface CamView : NSView
+@property (weak) id<CamControl> controller;
 @end
 
 @implementation CamView
@@ -29,9 +52,13 @@ static const double kDeviceRetrySec  = 0.5;   // intervalo entre tentativas
 - (BOOL)isOpaque              { return YES; }
 
 - (void)keyDown:(NSEvent *)event {
-    // ESC (keyCode 53) encerra. Cmd+Q é tratado pelo menu padrão.
-    if (event.keyCode == 53) {
-        [NSApp terminate:nil];
+    switch (event.keyCode) {
+        case 53:  [NSApp terminate:nil];            return;  // ESC encerra
+        case 49:  [self.controller swapCameras];    return;  // ESPAÇO troca
+    }
+    // 'S' salva (compara caractere, independe de layout de teclado).
+    if ([event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"s"]) {
+        [self.controller saveConfig];
         return;
     }
     [super keyDown:event];
@@ -39,88 +66,229 @@ static const double kDeviceRetrySec  = 0.5;   // intervalo entre tentativas
 @end
 
 // ── Delegate da aplicação ──────────────────────────────────────────────────
-@interface AppDelegate : NSObject <NSApplicationDelegate>
-@property (strong) NSWindow         *window;
-@property (strong) AVCaptureSession *session;
+@interface AppDelegate : NSObject <NSApplicationDelegate, CamControl>
+@property (strong) NSMutableArray<NSWindow *>                  *windows;  // 1 por tela
+@property (strong) NSMutableArray<AVCaptureVideoPreviewLayer *> *layers;  // 1 por tela
+@property (strong) NSMutableArray<AVCaptureSession *>          *sessions; // 1 por câmera viva
+@property (strong) NSMutableArray<NSString *>                  *camUIDs;  // uniqueID alinhado a sessions
+@property (strong) NSMutableArray<NSString *>                  *screenAssign; // uniqueID preferido por tela
 @end
 
 @implementation AppDelegate
 
-- (AVCaptureDevice *)waitForCamera {
-    // Tenta algumas vezes: no boot a câmera pode ainda não ter enumerado.
+// ── Caminho do arquivo de mapeamento ───────────────────────────────────────
+- (NSString *)configPath {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"camcam/cameras.conf"];
+}
+
+// Persistência: uma linha por tela, com o uniqueID da câmera preferida.
+// Linha vazia = "sem preferência" (será preenchida automaticamente).
+- (void)loadConfig {
+    self.screenAssign = [NSMutableArray array];
+    NSString *raw = [NSString stringWithContentsOfFile:[self configPath]
+                                              encoding:NSUTF8StringEncoding
+                                                 error:NULL];
+    if (!raw) return;
+    for (NSString *line in [raw componentsSeparatedByString:@"\n"]) {
+        NSString *uid = [line stringByTrimmingCharactersInSet:
+                            [NSCharacterSet whitespaceCharacterSet]];
+        [self.screenAssign addObject:uid];
+    }
+}
+
+- (void)saveConfig {
+    NSString *path = [self configPath];
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *body = [self.screenAssign componentsJoinedByString:@"\n"];
+    if ([body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]) {
+        fprintf(stderr, "camcam: mapeamento salvo em %s\n", path.UTF8String);
+    } else {
+        fprintf(stderr, "camcam: FALHA ao salvar mapeamento em %s\n", path.UTF8String);
+    }
+}
+
+// ── Espera por ao menos uma câmera no boot ─────────────────────────────────
+- (BOOL)waitForAnyCamera {
     for (int i = 0; i < kDeviceRetries; i++) {
-        AVCaptureDevice *dev =
-            [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
-        if (dev) return dev;
-        fprintf(stderr, "camcam: sem câmera, tentativa %d/%d\n",
-                i + 1, kDeviceRetries);
+        if ([AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo].count > 0) return YES;
+        fprintf(stderr, "camcam: sem câmera, tentativa %d/%d\n", i + 1, kDeviceRetries);
         [NSThread sleepForTimeInterval:kDeviceRetrySec];
     }
-    return nil;
+    return NO;
+}
+
+// ── Uma janela fullscreen + preview layer por tela (sem sessão ainda) ──────
+- (void)setupWindows {
+    self.windows = [NSMutableArray array];
+    self.layers  = [NSMutableArray array];
+
+    for (NSScreen *screen in [NSScreen screens]) {
+        NSRect frame = screen.frame;
+
+        NSWindow *win = [[KioskWindow alloc] initWithContentRect:frame
+                                                       styleMask:NSWindowStyleMaskBorderless
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
+        win.level = NSMainMenuWindowLevel + 1;   // por cima da menu bar
+        win.backgroundColor = [NSColor blackColor];
+        win.opaque = YES;
+
+        CamView *view = [[CamView alloc] initWithFrame:frame];
+        view.controller = self;
+        view.wantsLayer = YES;
+        view.layer.backgroundColor = [NSColor blackColor].CGColor;
+
+        AVCaptureVideoPreviewLayer *preview = [[AVCaptureVideoPreviewLayer alloc] init];
+        preview.frame = view.bounds;
+        preview.videoGravity = kVideoGravity;
+        preview.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        [view.layer addSublayer:preview];
+
+        win.contentView = view;
+        [win setFrame:frame display:YES];   // garante a janela na tela certa
+        [win makeKeyAndOrderFront:nil];
+        [win makeFirstResponder:view];
+
+        [self.windows addObject:win];
+        [self.layers  addObject:preview];
+    }
+}
+
+// ── Re-enumera câmeras: cria sessões novas, remove as que sumiram ──────────
+- (void)rebuildDevices {
+    NSArray<AVCaptureDevice *> *devs =
+        [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo];
+
+    NSMutableArray<NSString *> *liveUIDs = [NSMutableArray array];
+    for (AVCaptureDevice *d in devs) [liveUIDs addObject:d.uniqueID];
+
+    // Remove sessões de câmeras desconectadas.
+    for (NSInteger i = (NSInteger)self.sessions.count - 1; i >= 0; i--) {
+        if (![liveUIDs containsObject:self.camUIDs[i]]) {
+            [self.sessions[i] stopRunning];
+            [self.sessions removeObjectAtIndex:i];
+            [self.camUIDs  removeObjectAtIndex:i];
+        }
+    }
+
+    // Cria sessão para cada câmera nova.
+    for (AVCaptureDevice *d in devs) {
+        if ([self.camUIDs containsObject:d.uniqueID]) continue;
+
+        NSError *err = nil;
+        AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:d error:&err];
+        if (!input) {
+            fprintf(stderr, "camcam: erro ao abrir câmera %s: %s\n",
+                    d.localizedName.UTF8String, err.localizedDescription.UTF8String);
+            continue;
+        }
+        AVCaptureSession *sess = [[AVCaptureSession alloc] init];
+        if ([sess canSetSessionPreset:AVCaptureSessionPresetHigh]) {
+            sess.sessionPreset = AVCaptureSessionPresetHigh;
+        }
+        [sess addInput:input];
+        [sess startRunning];
+        [self.sessions addObject:sess];
+        [self.camUIDs  addObject:d.uniqueID];
+        fprintf(stderr, "camcam: câmera ativa: %s (%s)\n",
+                d.localizedName.UTF8String, d.uniqueID.UTF8String);
+    }
+
+    [self autoFillAssignments];
+    [self applyAssignments];
+}
+
+// Preenche telas sem preferência válida com câmeras ainda não atribuídas.
+// É isto que faz a 2ª câmera "assumir sozinha" a tela espelhada ao aparecer.
+- (void)autoFillAssignments {
+    while (self.screenAssign.count < self.windows.count) {
+        [self.screenAssign addObject:@""];
+    }
+    NSMutableArray<NSString *> *unassigned = [self.camUIDs mutableCopy];
+    [unassigned removeObjectsInArray:self.screenAssign];   // tira as já preferidas
+
+    for (NSUInteger s = 0; s < self.windows.count; s++) {
+        NSString *cur = self.screenAssign[s];
+        BOOL valid = cur.length && [self.camUIDs containsObject:cur];
+        if (!valid && unassigned.count > 0) {
+            self.screenAssign[s] = unassigned.firstObject;
+            [unassigned removeObjectAtIndex:0];
+        }
+    }
+}
+
+- (AVCaptureSession *)sessionForUID:(NSString *)uid {
+    if (!uid.length) return nil;
+    NSUInteger idx = [self.camUIDs indexOfObject:uid];
+    return (idx == NSNotFound) ? nil : self.sessions[idx];
+}
+
+// Aponta cada preview layer para a sessão da sua câmera preferida; sem ela,
+// espelha a primeira câmera disponível (fallback de 1 câmera).
+- (void)applyAssignments {
+    for (NSUInteger s = 0; s < self.layers.count; s++) {
+        AVCaptureSession *sess = [self sessionForUID:self.screenAssign[s]];
+        if (!sess && self.sessions.count > 0) sess = self.sessions.firstObject;  // espelho
+        if (self.layers[s].session != sess) self.layers[s].session = sess;
+    }
+}
+
+// ── CamControl: troca ao vivo ──────────────────────────────────────────────
+- (void)swapCameras {
+    if (self.screenAssign.count < 2) return;
+    NSString *tmp = self.screenAssign[0];
+    self.screenAssign[0] = self.screenAssign[1];
+    self.screenAssign[1] = tmp;
+    [self applyAssignments];
+    fprintf(stderr, "camcam: câmeras trocadas entre as telas\n");
+}
+
+// ── Hotplug: câmera conectada/desconectada em runtime ──────────────────────
+- (void)devicesChanged:(NSNotification *)note {
+    fprintf(stderr, "camcam: mudança de hardware de câmera — re-enumerando\n");
+    [self rebuildDevices];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
-    AVCaptureDevice *device = [self waitForCamera];
-    if (!device) {
+    self.sessions = [NSMutableArray array];
+    self.camUIDs  = [NSMutableArray array];
+
+    [self setupWindows];
+    if (self.windows.count == 0) {
+        fprintf(stderr, "camcam: nenhuma tela encontrada — encerrando.\n");
+        exit(0);
+    }
+
+    [self loadConfig];
+
+    if (![self waitForAnyCamera]) {
         // Sem câmera: sai limpo. O LaunchAgent (KeepAlive em crash) NÃO relança
         // em exit(0), evitando loop de respawn. Religar resolve quando houver câmera.
         fprintf(stderr, "camcam: nenhuma câmera encontrada — encerrando.\n");
         exit(0);
     }
 
-    NSError *error = nil;
-    AVCaptureDeviceInput *input =
-        [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
-    if (!input) {
-        fprintf(stderr, "camcam: erro ao abrir a câmera: %s\n",
-                error.localizedDescription.UTF8String);
-        exit(1);   // falha real → KeepAlive relança
-    }
+    [self rebuildDevices];
 
-    self.session = [[AVCaptureSession alloc] init];
-    if ([self.session canSetSessionPreset:AVCaptureSessionPresetHigh]) {
-        self.session.sessionPreset = AVCaptureSessionPresetHigh;
-    }
-    [self.session addInput:input];
-
-    // Janela borderless cobrindo a tela principal.
-    NSScreen *screen = [NSScreen mainScreen];
-    NSRect frame = screen.frame;
-    self.window = [[NSWindow alloc] initWithContentRect:frame
-                                              styleMask:NSWindowStyleMaskBorderless
-                                                backing:NSBackingStoreBuffered
-                                                  defer:NO];
-    self.window.level = NSMainMenuWindowLevel + 1;   // por cima da menu bar
-    self.window.backgroundColor = [NSColor blackColor];
-    self.window.opaque = YES;
-
-    CamView *view = [[CamView alloc] initWithFrame:frame];
-    view.wantsLayer = YES;
-    view.layer.backgroundColor = [NSColor blackColor].CGColor;
-
-    AVCaptureVideoPreviewLayer *preview =
-        [AVCaptureVideoPreviewLayer layerWithSession:self.session];
-    preview.frame = view.bounds;
-    preview.videoGravity = kVideoGravity;
-    preview.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-    [view.layer addSublayer:preview];
-
-    self.window.contentView = view;
-    [self.window makeKeyAndOrderFront:nil];
-    [self.window makeFirstResponder:view];
+    // Escuta conexão/desconexão de câmeras para reatribuir em runtime.
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(devicesChanged:)
+               name:AVCaptureDeviceWasConnectedNotification    object:nil];
+    [nc addObserver:self selector:@selector(devicesChanged:)
+               name:AVCaptureDeviceWasDisconnectedNotification object:nil];
 
     // Esconde Dock e menu bar; bloqueia troca de app (Cmd+Tab) no kiosk.
     [NSApp setPresentationOptions:NSApplicationPresentationHideDock |
                                   NSApplicationPresentationHideMenuBar |
                                   NSApplicationPresentationDisableProcessSwitching];
     [NSCursor hide];
-
-    [self.session startRunning];
 }
 
 - (void)applicationWillTerminate:(NSNotification *)note {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [NSCursor unhide];
-    [self.session stopRunning];
+    for (AVCaptureSession *s in self.sessions) [s stopRunning];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
