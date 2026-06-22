@@ -1,0 +1,29 @@
+[Unit]
+Description=camcam-pi — kiosk de câmera fullscreen (Estúdio AB / OCI BH)
+# Sobe depois que o sistema chega a multi-user; toma a tty1 do getty.
+After=multi-user.target
+Conflicts=getty@tty1.service
+# Backstop contra loop de respawn rápido (5 falhas em 60 s → para).
+# (No systemd atual estas chaves vivem em [Unit], não em [Service].)
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# __USER__ e __LAUNCHER__ são substituídos pelo install-pi.sh.
+User=__USER__
+# Acesso a /dev/dri (DRM), /dev/video* e teclado da tty.
+SupplementaryGroups=video render input tty
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+ExecStart=__LAUNCHER__
+
+# Análogo ao KeepAlive{SuccessfulExit=false} do LaunchAgent macOS:
+# relança só em crash. Saída limpa (tecla 'q' no mpv, exit 0) NÃO relança,
+# permitindo parar para manutenção. Sem câmera no boot = exit 0 = sem loop.
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

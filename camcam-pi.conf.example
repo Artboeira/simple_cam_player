@@ -1,0 +1,26 @@
+# camcam-pi.conf — configuração do kiosk de câmera no Raspberry Pi.
+# Copie para ~/camcam/camcam-pi.conf (o install-pi.sh já faz isso) e edite.
+# Sintaxe shell (KEY=valor, sem espaços ao redor do =). Reinicie o serviço
+# depois de editar:  sudo systemctl restart camcam-pi
+
+# Nó da câmera. UVC às vezes cria 2 nós (video0 = captura, video1 = metadata);
+# se a imagem não vier no video0, tente video1.
+DEVICE=/dev/video0
+
+# Resolução e taxa de quadros pedidas à câmera.
+WIDTH=1280
+HEIGHT=720
+FPS=30
+
+# Formato de captura:
+#   mjpeg    — comprimido na câmera, leve no USB e no decode (recomendado no Pi 3)
+#   yuyv422  — cru; fallback se houver travamento, geralmente em 640x480
+FORMAT=mjpeg
+
+# Enquadramento:
+#   fill     — preenche a tela e corta a sobra (≈ ResizeAspectFill)
+#   contain  — mostra tudo, com tarjas pretas (≈ ResizeAspect)
+FIT=fill
+
+# Rotação da imagem para instalação em retrato: 0 | 90 | 180 | 270
+ROTATE=0
